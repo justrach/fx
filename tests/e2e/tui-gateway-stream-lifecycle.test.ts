@@ -10066,11 +10066,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(heldResult!).toContain(heldBack);
         expect(countOccurrences(heldBody!, heldBack)).toBe(2);
         releaseChild();
-        await session.waitForText("STEER_WAIT_DONE", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("STEER_WAIT_DONE", TIMEOUT);
         // The next wait, still with no answer, waited for the real report.
         expect(holds).toBe(1);
         expect(reportBody).toBeDefined();
         expect(countOccurrences(reportBody!, heldBack)).toBe(2);
+        const { prompt = [] } = parseGatewayRequest(reportBody!);
+        const reports = prompt
+          .filter((message) => message.role === "user")
+          .map((message) => contentText(message.content))
+          .filter((text) => text.startsWith(header));
+        expect(reports).toEqual([expect.stringContaining("STEER_CHILD_REPLY")]);
         const live = await session.captureFullScrollback();
         expect(live).not.toContain("STEER_WAIT_LOOPED");
         expect(live).not.toContain("STEER_WAIT_UNEXPECTED");
