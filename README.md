@@ -59,7 +59,7 @@ cd your-project
 fx
 ```
 
-Type what you want done and press Enter. `/help` lists the slash commands. If something doesn't work, run `fx doctor` to check your setup.
+Type what you want done and press Enter. If the main agent is waiting for a subagent, you can still send it a follow-up. The subagent keeps working. `/help` lists the slash commands. If something doesn't work, run `fx doctor` to check your setup.
 
 To send one request without the interactive shell, use `fx ask`. Add `--json` when a script needs to read the result:
 
