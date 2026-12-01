@@ -131,6 +131,8 @@ Google AI Ultra plan sign-in uses fx's own Google OAuth client. Forks and redist
 
 `zig build test` runs the unit tests, which sit next to the code they cover. The end-to-end tests in [`tests/e2e/`](tests/e2e) drive the built binary through tmux and need [Bun](https://bun.sh).
 
+To try fx on a pinned coding task, see the [DeepSWE benchmark runner](benchmarks/deepswe/README.md). Its default smoke test makes no live model requests.
+
 The source is laid out like this:
 
 ```text
