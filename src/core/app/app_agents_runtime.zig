@@ -676,6 +676,8 @@ pub const ReportPost = struct {
     outcome: subagent_child_state.Outcome = .completed,
     /// The report's output, or the message's text.
     text: []u8,
+    evidence: ?subagent_reports.Evidence = null,
+    evidence_arena: std.heap.ArenaAllocator,
     /// A report's count of the parent's messages a user's stop dropped.
     dropped: usize = 0,
     /// Who started a report's work and why it was cancelled.
@@ -701,8 +703,16 @@ pub const ReportPost = struct {
         errdefer handoff_alloc.free(owned_child);
         const owned_work = try handoff_alloc.dupe(u8, work_id);
         errdefer handoff_alloc.free(owned_work);
+        var evidence_arena = std.heap.ArenaAllocator.init(handoff_alloc);
+        errdefer evidence_arena.deinit();
+        const evidence = if (delivery == .report and delivery.report.evidence != null)
+            try delivery.report.evidence.?.clone(evidence_arena.allocator())
+        else
+            null;
         post.* = .{
             .host = host,
+            .evidence = evidence,
+            .evidence_arena = evidence_arena,
             .kind = if (delivery == .report) .report else .message,
             .from_owner = delivery == .message and delivery.message.to == .owners_parent,
             .agent = owned_agent,
@@ -739,6 +749,7 @@ pub const ReportPost = struct {
         handoff_alloc.free(self.child_id);
         handoff_alloc.free(self.work_id);
         handoff_alloc.free(self.text);
+        self.evidence_arena.deinit();
         for (self.typed_lines) |line| handoff_alloc.free(line);
         handoff_alloc.free(self.typed_lines);
         handoff_alloc.destroy(self);
@@ -3776,6 +3787,7 @@ pub fn Runtime(comptime App: type) type {
                     .work_id = post.work_id,
                     .outcome = post.outcome,
                     .output = post.text,
+                    .evidence = post.evidence,
                     .dropped = post.dropped,
                     .end = post.end,
                     .idle = post.idle,

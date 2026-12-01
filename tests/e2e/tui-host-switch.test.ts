@@ -1330,6 +1330,50 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a subagent report separates the child's claim from observed writes and shell exits",
+    async () => {
+      let report: { output: string; evidence?: { changed_files: string[]; commands: Array<{ call_id: string; exit_code: number }> } } | undefined;
+      const parentIdle = held();
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          await parentIdle.promise;
+          if (!toolResultText(body, "edit_note")) return toolCall("edit_note", "edit_file", { path: "note.txt", old_string: "draft", new_string: "reviewed" });
+          if (!toolResultText(body, "check_note")) return toolCall("check_note", "shell", { action: "run", command: "test -s note.txt" });
+          if (!toolResultText(body, "check_marker")) return toolCall("check_marker", "shell", { action: "run", command: "test -f missing-marker" });
+          return text("claim", "All checks passed.");
+        }
+        const frame = userTexts(body).find((value) => value.startsWith(REPORT_HEADER));
+        if (frame) {
+          report = JSON.parse(frame.slice(REPORT_HEADER.length).trim());
+          return text("parent", "Received the worker report.");
+        }
+        if (!body.includes('"delegate_note"')) return toolCall("delegate_note", "subagent", { action: "message", agent: "worker", message: "Edit the note and check it." });
+        return text("waiting", "Waiting for the worker.");
+      }, async (session, { workspace, stderrPath }) => {
+        writeFileSync(join(workspace, "note.txt"), "draft\n");
+        await session.sendText("SWITCH_USER Delegate the note check.");
+        try {
+          await session.waitForReplyAndTurnEnd("Waiting for the worker.");
+        } finally {
+          parentIdle.release();
+        }
+        await session.waitForReplyAndTurnEnd("Received the worker report.");
+        await session.waitForText("check_marker exited 1");
+        await session.sendKeys("C-o");
+        const transcript = await session.waitForText("Observed by fx:");
+        for (const line of ["All checks passed.", "Changed: note.txt", "check_note: exit 0", "check_marker: exit 1"]) expect(transcript).toContain(line);
+        await session.sendKeys("C-o");
+        expect(readFileSync(join(workspace, "note.txt"), "utf8")).toBe("reviewed\n");
+        expect(readFileSync(stderrPath!, "utf8")).toBe("");
+      }, undefined, false, { FX_PERMISSION_MODE: "full-access" }, {}, "", true);
+      expect(report?.output).toBe("All checks passed.");
+      expect(report?.evidence?.changed_files).toEqual(["note.txt"]);
+      expect(report?.evidence?.commands).toEqual([{ call_id: "check_note", exit_code: 0 }, { call_id: "check_marker", exit_code: 1 }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a subagent the user stops tells main which files it changed before it ended",
     async () => {
       let childCalls = 0;

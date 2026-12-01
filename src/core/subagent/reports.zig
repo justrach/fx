@@ -13,6 +13,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 
 const Allocator = std.mem.Allocator;
+pub const Evidence = @import("report_evidence.zig").Evidence;
 
 /// When a child reports back on its own. Failures always report.
 pub const Rule = enum {
@@ -171,6 +172,8 @@ pub const Report = struct {
     outcome: child_state.Outcome,
     /// The child's last reply for the work, as it wrote it.
     output: []const u8,
+    /// Observations fx recovered from this work's saved tool results, not the child's reply.
+    evidence: ?Evidence = null,
     /// How many of the parent's messages waiting for the child the user's
     /// stop dropped. A cancelled report with no `work_id` is the notice of
     /// that drop when the stopped work owed no report. A failed report with
@@ -247,6 +250,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
         .work_id = report.work_id,
         .outcome = @tagName(report.outcome),
         .output = output,
+        .evidence = report.evidence,
         .dropped = if (report.dropped > 0) @as(?usize, report.dropped) else null,
         // A turn the child's own child woke works for the parent, as one
         // the parent sent would, so only the user's turns are named.
@@ -369,7 +373,7 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    const Fields = struct { agent: []const u8 = "", outcome: []const u8 = "", output: []const u8 = "", message: []const u8 = "" };
+    const Fields = struct { agent: []const u8 = "", outcome: []const u8 = "", output: []const u8 = "", message: []const u8 = "", evidence: ?Evidence = null };
     const fields = json_decode.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -385,14 +389,36 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     else
         try scratch.print("report from {s}", .{agent});
     const body = if (is_report) fields.output else fields.message;
-    const preview = try tool_presentation.subagentPreview(scratch, body);
-    const status = if (preview.len == 0) try alloc.dupe(u8, lead) else try alloc.print("{s} · {s}", .{ lead, preview });
+    const evidence = if (is_report) fields.evidence else null;
+    // The compact row drops the reply after the separator. An observed
+    // nonzero exit belongs with the turn outcome, not in that reply.
+    const status = blk: {
+        if (evidence) |observed| for (observed.commands) |command| {
+            if (command.exit_code == 0) continue;
+            const id = try tool_presentation.subagentPreview(scratch, command.call_id);
+            break :blk try alloc.print("{s}; {s} exited {d}", .{ lead, id, command.exit_code });
+        };
+        const preview = try tool_presentation.subagentPreview(scratch, body);
+        break :blk if (preview.len == 0) try alloc.dupe(u8, lead) else try alloc.print("{s} · {s}", .{ lead, preview });
+    };
     errdefer alloc.free(status);
     const failed = if (outcome) |ended| switch (ended) {
         .completed, .cancelled => false,
         .failed, .interrupted, .lost => true,
     } else false;
-    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body) };
+    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = if (evidence) |observed| try evidenceDetail(alloc, body, observed) else try alloc.dupe(u8, body) };
+}
+
+fn evidenceDetail(alloc: Allocator, body: []const u8, evidence: Evidence) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    out.writer.writeAll("Observed by fx:") catch return error.OutOfMemory;
+    for (evidence.changed_files) |file| out.writer.print("\n  Changed: {f}", .{text_utils.terminalSafe(file)}) catch return error.OutOfMemory;
+    for (evidence.commands) |command| out.writer.print("\n  {f}: exit {d}", .{ text_utils.terminalSafe(command.call_id), command.exit_code }) catch return error.OutOfMemory;
+    if (evidence.omitted_file_changes > 0) out.writer.print("\n  Omitted file changes: {d}", .{evidence.omitted_file_changes}) catch return error.OutOfMemory;
+    if (evidence.omitted_commands > 0) out.writer.print("\n  Omitted command exits: {d}", .{evidence.omitted_commands}) catch return error.OutOfMemory;
+    if (body.len > 0) out.writer.print("\n\nSubagent reply:\n{s}", .{body}) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 test "a monitor's event draws as a message from the monitor" {

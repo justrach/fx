@@ -2204,13 +2204,21 @@ pub const Runtime = struct {
         const facts: IdleFacts = if (notice) .{} else self.idleFactsAfterEnd(a, end);
         var reported = end;
         reported.start_held = end.start_held or facts.holds_work;
+        const saved = self.savedReportTurn(a, end) catch |err| missing: {
+            debug_trace.eventf("mailbox", "report_turn_unavailable", .{}, "child={s} work_id={s} err={s}", .{ end.child_id, end.work_id, @errorName(err) });
+            break :missing SavedReportTurn{};
+        };
+        const evidence = if (saved.memory) |memory| reports.Evidence.fromExecution(a, memory) catch |err| unavailable: {
+            debug_trace.eventf("mailbox", "report_evidence_unavailable", .{}, "err={s}", .{@errorName(err)});
+            break :unavailable null;
+        } else null;
         const output = if (notice)
             (a.print("The user {s} it, and {d} of your messages waiting for it were dropped.", .{
                 if (dropped.closed) "closed" else "stopped",
                 dropped.count,
             }) catch "")
         else
-            self.reportOutput(a, reported) catch (if (end.start_failure != null) start_failed_report_fallback else "");
+            reportOutput(a, reported, saved) catch (if (end.start_failure != null) start_failed_report_fallback else "");
         const agent = self.childName(a, end.child_id) catch |err| blk: {
             debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ end.child_id, @errorName(err) });
             break :blk end.child_id;
@@ -2223,6 +2231,7 @@ pub const Runtime = struct {
             .call_id = if (notice) "" else self.callOf(a, end.work_id),
             .outcome = end.outcome,
             .output = output,
+            .evidence = evidence,
             .dropped = dropped.count,
             .end = end.end,
             .idle = idle,
@@ -2282,13 +2291,10 @@ pub const Runtime = struct {
 
     /// What a report says about the work: the child's reply, or how it
     /// ended, with any text it had written.
-    fn reportOutput(self: *Runtime, a: Allocator, end: managed_owner.WorkEnd) ![]const u8 {
+    fn reportOutput(a: Allocator, end: managed_owner.WorkEnd, turn: SavedReportTurn) ![]const u8 {
         // A work that never began has no reply, and nothing it changed.
         if (end.start_failure) |cause| return startFailedReport(a, cause, end.start_messages, end.start_held);
-        const saved = if (end.reply) |reply|
-            reply
-        else
-            self.managedResultText(a, end.child_id, end.work_id) catch null;
+        const saved = end.reply orelse turn.reply;
         // An empty reply says nothing, so the report reads as if it had none.
         const text = if (saved) |value| (if (value.len > 0) value else null) else null;
         const output = switch (end.outcome) {
@@ -2301,22 +2307,25 @@ pub const Runtime = struct {
         // Work that ended early says what it already changed, so its parent
         // neither redoes it nor misses it. The list is extra: without it the
         // report still goes.
-        const changed = (self.changedFiles(a, end.child_id, end.work_id) catch |err| unread: {
+        const changed = (listChangedFiles(a, (turn.memory orelse return output).files) catch |err| unread: {
             debug_trace.eventf("mailbox", "report_files_unavailable", .{}, "child={s} work_id={s} err={s}", .{ end.child_id, end.work_id, @errorName(err) });
             break :unread null;
         }) orelse return output;
         return a.print("{s}\n\nFiles it changed before it ended: {s}", .{ output, changed });
     }
 
-    /// The files work `work_id` changed, from its saved turn
-    /// (`listChangedFiles`).
-    fn changedFiles(self: *Runtime, a: Allocator, child_id: []const u8, work_id: []const u8) !?[]const u8 {
-        const history = try self.children.parent.store.childHistory(a, child_id);
-        return listChangedFiles(a, switch (turnForWork(history, work_id) orelse return null) {
-            .assistant => |value| value.execution.files,
-            .interrupted => |value| value.execution.files,
-            .compacted_summary => return null,
-        });
+    const SavedReportTurn = struct { reply: ?[]const u8 = null, memory: ?types.ExecutionMemory = null };
+
+    /// The reply and its evidence borrow the same saved turn, also on redelivery.
+    fn savedReportTurn(self: *Runtime, arena: Allocator, end: managed_owner.WorkEnd) !SavedReportTurn {
+        if (end.work_id.len == 0 or end.start_failure != null or end.outcome == .lost) return .{};
+        // A turn typed on the child's screen has no work id in its history.
+        if (end.reply != null and end.end.started_by == .user) return .{};
+        const history = try self.children.parent.store.childHistory(arena, end.child_id);
+        return switch (turnForWork(history, end.work_id) orelse return .{}) {
+            inline .assistant, .interrupted => |value| .{ .reply = value.assistant, .memory = value.saved_execution orelse value.execution },
+            .compacted_summary => .{},
+        };
     }
 
     fn childName(self: *Runtime, a: Allocator, child_id: []const u8) ![]const u8 {
@@ -4307,18 +4316,6 @@ pub const Runtime = struct {
             },
             .language = defaults.conversation_language,
         }, keep_existing);
-    }
-
-    fn managedResultText(
-        self: *Runtime,
-        alloc: Allocator,
-        child_id: []const u8,
-        work_id: []const u8,
-    ) !?[]u8 {
-        const history = self.children.parent.store.childHistory(alloc, child_id) catch return null;
-        defer types.freeHistoryTurnSlice(alloc, history);
-        const text = assistantTextForWork(history, work_id) orelse return null;
-        return @as(?[]u8, try alloc.dupe(u8, text));
     }
 
     /// True when every override field set on `override` matches the existing
@@ -11047,17 +11044,6 @@ fn makeManagedWork(
         .root_user_evidence_complete = options.root_user_evidence_complete,
         .permission_mode = options.parent_permission_mode,
         .created_at_ms = options.timestamp_ms,
-    };
-}
-
-fn assistantTextForWork(
-    history: []const types.HistoryTurn,
-    work_id: []const u8,
-) ?[]const u8 {
-    return switch (turnForWork(history, work_id) orelse return null) {
-        .assistant => |value| value.assistant,
-        .interrupted => |value| value.assistant orelse "",
-        .compacted_summary => null,
     };
 }
 
